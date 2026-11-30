@@ -63,10 +63,19 @@ def standardize(df):
     return df[FIELDS]
 
 
+def parse_date_series(values):
+    """Parse mixed date formats consistently, including day-first report dates."""
+    try:
+        return pd.to_datetime(values, dayfirst=True, errors="coerce", format="mixed")
+    except (TypeError, ValueError):
+        # Compatibility fallback for older pandas versions without format='mixed'.
+        return values.apply(lambda value: pd.to_datetime(value, dayfirst=True, errors="coerce"))
+
+
 def parse_dates(df):
     df = df.copy()
     for c in DATE_FIELDS:
-        df[c] = pd.to_datetime(df[c], dayfirst=True, errors="coerce")
+        df[c] = parse_date_series(df[c])
     for c in NUMERIC_FIELDS:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     return df
@@ -475,13 +484,11 @@ total = len(df)
 valid = int((df["Status"] == "Valid / Reconciled").sum())
 review = int((df["Status"] == "Requires Review").sum())
 
-# Key data-quality indicators requested by the Accounts Team.
+# Build a cell-level exception list: one entry per missing field in each transaction.
 required_fields = [field for field in FIELDS if field != "Order ID"]
 missing_cells_by_column = blank_mask(df[required_fields])
 blank_cell_count = int(missing_cells_by_column.to_numpy().sum())
 rows_with_nulls = int(missing_cells_by_column.any(axis=1).sum())
-
-# Build a cell-level exception list: one entry per missing field in each transaction.
 # This makes missing Order IDs and any other blank field directly traceable to its row.
 missing_cell_records = []
 for row_pos, source_row in enumerate(df.index):
@@ -531,7 +538,83 @@ net_sale_mismatch_mask = df["Issue Codes"].str.contains("TRAVEL_NET_SALE", na=Fa
 # Dashboard charts first: agent sales ranking and reconciliation issue profile.
 st.markdown("### Dashboard Visual Summary")
 
-dashboard_sales = df.copy()
+# Date-range filter: one filtered dataframe is the source for every dashboard chart and indicator.
+dashboard_tran_dates = parse_date_series(df["Tran Date"])
+valid_dashboard_dates = dashboard_tran_dates.dropna()
+
+if not valid_dashboard_dates.empty:
+    min_dashboard_date = valid_dashboard_dates.min().date()
+    max_dashboard_date = valid_dashboard_dates.max().date()
+
+    from_col, to_col = st.columns(2)
+    with from_col:
+        selected_from_date = st.date_input(
+            "From Date",
+            value=min_dashboard_date,
+            min_value=min_dashboard_date,
+            max_value=max_dashboard_date,
+            key="dashboard_from_date",
+        )
+    with to_col:
+        selected_to_date = st.date_input(
+            "To Date",
+            value=max_dashboard_date,
+            min_value=min_dashboard_date,
+            max_value=max_dashboard_date,
+            key="dashboard_to_date",
+        )
+
+    if selected_from_date > selected_to_date:
+        st.warning("From Date cannot be later than To Date. Please correct the selected dates.")
+        chart_df = df.iloc[0:0].copy()
+    else:
+        # Use a half-open timestamp interval to include every time on the To Date.
+        # Keep the original row index so row-level validation results remain aligned.
+        range_start = pd.Timestamp(selected_from_date)
+        range_end_exclusive = pd.Timestamp(selected_to_date) + pd.Timedelta(days=1)
+        selected_date_mask = (
+            dashboard_tran_dates.ge(range_start)
+            & dashboard_tran_dates.lt(range_end_exclusive)
+        )
+        chart_df = df.loc[selected_date_mask].copy()
+
+    st.caption(
+        f"Showing {len(chart_df):,} of {len(df):,} records for Tran Date "
+        f"{selected_from_date.strftime('%d %b %Y')} to "
+        f"{selected_to_date.strftime('%d %b %Y')}. All dashboard charts, sales analytics "
+        "and issue indicators below use this selected period."
+    )
+else:
+    chart_df = df.iloc[0:0].copy()
+    st.warning("No valid Tran Date values were found. Date-based dashboard results cannot be displayed.")
+
+chart_total = len(chart_df)
+chart_required_fields = [field for field in FIELDS if field != "Order ID"]
+chart_missing_cells = blank_mask(chart_df[chart_required_fields])
+chart_rows_with_nulls = int(chart_missing_cells.any(axis=1).sum())
+
+# Recalculate duplicate-ticket flags within the selected period so a duplicate
+# outside the chosen dates cannot affect the selected-period issue count.
+chart_desc = chart_df["DESC"].astype("string").str.strip().str.upper()
+chart_ticket = chart_df["Ticket No"].astype("string").str.strip().str.upper()
+chart_valid_travel_ticket = chart_desc.eq("TRAVEL") & ~blank_mask(chart_df["Ticket No"])
+chart_duplicate_mask = pd.Series(False, index=chart_df.index, dtype=bool)
+chart_duplicate_mask.loc[chart_valid_travel_ticket] = chart_ticket.loc[chart_valid_travel_ticket].duplicated(keep=False)
+chart_duplicate_count = int(chart_duplicate_mask.sum())
+chart_ticket_series_issue_count = int(
+    (blank_mask(chart_df["Ticket No"]) | chart_df["Ticket Sequence Check"].eq("Sequence Break")).sum()
+)
+chart_online_mask = (
+    chart_df["Payment Mode"].astype("string").str.strip().str.casefold().eq("online").fillna(False)
+    & chart_df["Party Name"].astype("string").str.strip().str.casefold().eq("online").fillna(False)
+    & chart_df["Location"].astype("string").str.strip().str.casefold().eq("online").fillna(False)
+)
+chart_blank_online_order_id = chart_online_mask & blank_mask(chart_df["Order ID"])
+chart_net_sale_mismatch_mask = chart_df["Issue Codes"].str.contains("TRAVEL_NET_SALE", na=False)
+chart_valid = int(chart_df["Status"].eq("Valid / Reconciled").sum())
+chart_review = int(chart_df["Status"].eq("Requires Review").sum())
+
+dashboard_sales = chart_df.copy()
 dashboard_sales["DESC_NORMALIZED"] = dashboard_sales["DESC"].astype("string").str.strip().str.upper()
 dashboard_sales["Net Sale"] = pd.to_numeric(dashboard_sales["Net Sale"], errors="coerce")
 dashboard_sales["LOCATION_NORMALIZED"] = dashboard_sales["Location"].astype("string").str.strip().str.casefold()
@@ -549,15 +632,15 @@ top_agents = (
     .sort_values("Net Sale", ascending=False).head(10)
 )
 issue_counts = {
-    "Missing / Null Data": rows_with_nulls,
-    "Duplicate Data": duplicate_transaction_count,
-    "Ticket Series Break": ticket_series_issue_count,
-    "Net Sale Discrepancy": int(net_sale_mismatch_mask.sum()),
-    "Online Missing Order ID": int(blank_online_order_id_dashboard.sum()),
+    "Missing / Null Data": chart_rows_with_nulls,
+    "Duplicate Data": chart_duplicate_count,
+    "Ticket Series Break": chart_ticket_series_issue_count,
+    "Net Sale Discrepancy": int(chart_net_sale_mismatch_mask.sum()),
+    "Online Missing Order ID": int(chart_blank_online_order_id.sum()),
 }
 issue_summary = pd.DataFrame([
     {"Discrepancy": label, "Count": count,
-     "Percentage": (count / total * 100) if total else 0.0}
+     "Percentage": (count / chart_total * 100) if chart_total else 0.0}
     for label, count in issue_counts.items()
 ])
 chart_left, chart_mid, chart_right = st.columns([1.25, 1, 1.15])
@@ -600,16 +683,16 @@ with chart_right:
 
 st.markdown("### Errors/Issues Indicators")
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Total Records", f"{total:,}")
-c2.metric("Transactions with Missing Values", f"{rows_with_nulls:,}", f"{(rows_with_nulls / total * 100):.1f}% of records" if total else "0%")
-c3.metric("Duplicate TRAVEL Tickets", f"{duplicate_transaction_count:,}", f"{(duplicate_transaction_count / total * 100):.1f}% of records" if total else "0%")
-c4.metric("Ticket Series Break / Missing Tickets", f"{ticket_series_issue_count:,}", f"{(ticket_series_issue_count / total * 100):.1f}% of records" if total else "0%")
+c1.metric("Total Records", f"{chart_total:,}")
+c2.metric("Transactions with Missing Values", f"{chart_rows_with_nulls:,}", f"{(chart_rows_with_nulls / chart_total * 100):.1f}% of selected records" if chart_total else "0%")
+c3.metric("Duplicate TRAVEL Tickets", f"{chart_duplicate_count:,}", f"{(chart_duplicate_count / chart_total * 100):.1f}% of selected records" if chart_total else "0%")
+c4.metric("Ticket Series Break / Missing Tickets", f"{chart_ticket_series_issue_count:,}", f"{(chart_ticket_series_issue_count / chart_total * 100):.1f}% of selected records" if chart_total else "0%")
 
 c5, c6, c7, c8 = st.columns(4)
-c5.metric("Net Sale Discrepancies", f"{int(net_sale_mismatch_mask.sum()):,}", f"{(int(net_sale_mismatch_mask.sum()) / total * 100):.1f}% of records" if total else "0%")
-c6.metric("Blank Order IDs", f"{int(blank_online_order_id_dashboard.sum()):,}", f"{(int(blank_online_order_id_dashboard.sum()) / total * 100):.1f}% of records" if total else "0%")
-c7.metric("Valid / Reconciled", f"{valid:,}")
-c8.metric("Requires Review", f"{review:,}")
+c5.metric("Net Sale Discrepancies", f"{int(chart_net_sale_mismatch_mask.sum()):,}", f"{(int(chart_net_sale_mismatch_mask.sum()) / chart_total * 100):.1f}% of selected records" if chart_total else "0%")
+c6.metric("Blank Order IDs", f"{int(chart_blank_online_order_id.sum()):,}", f"{(int(chart_blank_online_order_id.sum()) / chart_total * 100):.1f}% of selected records" if chart_total else "0%")
+c7.metric("Valid / Reconciled", f"{chart_valid:,}")
+c8.metric("Requires Review", f"{chart_review:,}")
 
 st.divider()
 # Sales analytics and lightweight projections for an at-a-glance view.
@@ -617,7 +700,7 @@ st.divider()
 st.subheader("Sales Analytics")
 st.caption("Sales charts use TRAVEL transactions and Net Sale values. No sales projection is displayed.")
 
-sales_df = df.copy()
+sales_df = chart_df.copy()
 sales_df["DESC_NORMALIZED"] = sales_df["DESC"].astype("string").str.strip().str.upper()
 sales_df["Tran Date"] = pd.to_datetime(sales_df["Tran Date"], errors="coerce")
 sales_df["Net Sale"] = pd.to_numeric(sales_df["Net Sale"], errors="coerce")
